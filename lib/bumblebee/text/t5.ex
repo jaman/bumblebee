@@ -47,6 +47,11 @@ defmodule Bumblebee.Text.T5 do
         default: 128,
         docs: "the maximum distance of the relative attention bias"
       ],
+      relative_attention_bias_per_block: [
+        default: false,
+        doc:
+          "whether every block has its own relative attention bias (UMT5), rather than all blocks using the first block's"
+      ],
       activation: [
         default: :relu,
         doc: "the activation function"
@@ -411,7 +416,7 @@ defmodule Bumblebee.Text.T5 do
           num_buckets: spec.relative_attention_num_buckets,
           max_distance: spec.relative_attention_max_distance
         ],
-        share_attention_relative_bias: true,
+        share_attention_relative_bias: not spec.relative_attention_bias_per_block,
         attention_scale: 1,
         name: join(name, "blocks")
       )
@@ -468,7 +473,7 @@ defmodule Bumblebee.Text.T5 do
           num_buckets: spec.relative_attention_num_buckets,
           max_distance: spec.relative_attention_max_distance
         ],
-        share_attention_relative_bias: true,
+        share_attention_relative_bias: not spec.relative_attention_bias_per_block,
         attention_scale: 1,
         name: join(name, "blocks")
       )
@@ -549,7 +554,8 @@ defmodule Bumblebee.Text.T5 do
           ffn_gated_activation: {"feed_forward_proj", ffn_gated_activation()},
           dropout_rate: {"dropout", number()},
           initializer_scale: {"initializer_factor", number()},
-          tie_word_embeddings: {"tie_word_embeddings", boolean()}
+          tie_word_embeddings: {"tie_word_embeddings", boolean()},
+          relative_attention_bias_per_block: {"model_type", umt5()}
         ) ++ Shared.common_options_from_transformers(data, spec)
 
       @for.config(spec, opts)
@@ -563,6 +569,10 @@ defmodule Bumblebee.Text.T5 do
           value -> Shared.Converters.activation().(name, value)
         end
       end
+    end
+
+    defp umt5() do
+      fn _name, value -> {:ok, value == "umt5"} end
     end
 
     defp ffn_gated_activation() do
@@ -582,8 +592,8 @@ defmodule Bumblebee.Text.T5 do
         "encoder.blocks.{n}.self_attention.key" => "encoder.block.{n}.layer.0.SelfAttention.k",
         "encoder.blocks.{n}.self_attention.value" => "encoder.block.{n}.layer.0.SelfAttention.v",
         "encoder.blocks.{n}.self_attention.output" => "encoder.block.{n}.layer.0.SelfAttention.o",
-        "encoder.blocks.0.self_attention.relative_attention_bias" =>
-          "encoder.block.0.layer.0.SelfAttention.relative_attention_bias",
+        "encoder.blocks.{n}.self_attention.relative_attention_bias" =>
+          "encoder.block.{n}.layer.0.SelfAttention.relative_attention_bias",
         "encoder.blocks.{n}.output_norm" => "encoder.block.{n}.layer.1.layer_norm",
         "encoder.blocks.{n}.ffn.gate" => "encoder.block.{n}.layer.1.DenseReluDense.wi_0",
         "encoder.blocks.{n}.ffn.intermediate" =>
@@ -599,8 +609,8 @@ defmodule Bumblebee.Text.T5 do
         "decoder.blocks.{n}.self_attention.key" => "decoder.block.{n}.layer.0.SelfAttention.k",
         "decoder.blocks.{n}.self_attention.value" => "decoder.block.{n}.layer.0.SelfAttention.v",
         "decoder.blocks.{n}.self_attention.output" => "decoder.block.{n}.layer.0.SelfAttention.o",
-        "decoder.blocks.0.self_attention.relative_attention_bias" =>
-          "decoder.block.0.layer.0.SelfAttention.relative_attention_bias",
+        "decoder.blocks.{n}.self_attention.relative_attention_bias" =>
+          "decoder.block.{n}.layer.0.SelfAttention.relative_attention_bias",
         "decoder.blocks.{n}.cross_attention_norm" => "decoder.block.{n}.layer.1.layer_norm",
         "decoder.blocks.{n}.cross_attention.key" => "decoder.block.{n}.layer.1.EncDecAttention.k",
         "decoder.blocks.{n}.cross_attention.query" =>

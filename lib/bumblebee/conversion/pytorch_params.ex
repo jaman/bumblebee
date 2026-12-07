@@ -28,6 +28,9 @@ defmodule Bumblebee.Conversion.PyTorchParams do
       and loads the params file. Defaults to
       `Bumblebee.Conversion.PyTorchLoader.load!/1`
 
+    * `:param_transform` - a 2-arity function applied to each parameter
+      right after it is loaded, see `Bumblebee.load_model/2`
+
   """
   @spec load_params!(Axon.t(), map(), Path.t() | list(Path.t()), keyword()) :: %Axon.ModelState{}
   def load_params!(model, input_template, path, opts \\ []) do
@@ -37,7 +40,8 @@ defmodule Bumblebee.Conversion.PyTorchParams do
         :log_params_diff,
         :backend,
         params_mapping: %{},
-        loader_fun: &Bumblebee.Conversion.PyTorchLoader.load!/1
+        loader_fun: &Bumblebee.Conversion.PyTorchLoader.load!/1,
+        param_transform: fn value, _parameter -> value end
       ])
 
     with_default_backend(opts[:backend], fn ->
@@ -58,7 +62,16 @@ defmodule Bumblebee.Conversion.PyTorchParams do
       model_state = Axon.trace_init(model, input_template)
 
       params_expr = model_state.data
-      {params, diff} = init_params(model, params_expr, pytorch_state, opts[:params_mapping])
+
+      {params, diff} =
+        init_params(
+          model,
+          params_expr,
+          pytorch_state,
+          opts[:params_mapping],
+          opts[:param_transform]
+        )
+
       model_state = %{model_state | data: params}
 
       params_complete? = diff.missing == [] and diff.mismatched == []
@@ -95,7 +108,7 @@ defmodule Bumblebee.Conversion.PyTorchParams do
       Nx.Container.impl_for(value) != nil
   end
 
-  defp init_params(model, params_expr, pytorch_state, params_mapping) do
+  defp init_params(model, params_expr, pytorch_state, params_mapping, param_transform) do
     layers =
       model
       |> Utils.Axon.nodes_with_names()
@@ -156,6 +169,14 @@ defmodule Bumblebee.Conversion.PyTorchParams do
                 case verify_param_shape(param_expr, value) do
                   :ok ->
                     value = ensure_type(param_expr, value)
+
+                    value =
+                      param_transform.(value, %{
+                        layer: layer_name,
+                        op: layer.op_name,
+                        param: param.name
+                      })
+
                     {value, diff}
 
                   {:error, expected, actual} ->
@@ -233,15 +254,12 @@ defmodule Bumblebee.Conversion.PyTorchParams do
   # If a subset of `names` is present in `prefixed_names` under the
   # same prefix, finds that prefix.
   defp maybe_prefix(names, prefixed_names) do
-    (names -- prefixed_names)
-    |> Enum.map(fn name ->
-      suffix = "." <> name
+    present = MapSet.new(prefixed_names)
+    prefixes = prefixes_by_suffix(prefixed_names)
 
-      for prefixed_name <- prefixed_names,
-          String.ends_with?(prefixed_name, suffix),
-          do: String.replace_suffix(prefixed_name, suffix, ""),
-          into: MapSet.new()
-    end)
+    names
+    |> Enum.reject(&MapSet.member?(present, &1))
+    |> Enum.map(&Map.get(prefixes, &1, MapSet.new()))
     |> Enum.reject(&Enum.empty?/1)
     |> case do
       [] ->
@@ -254,6 +272,17 @@ defmodule Bumblebee.Conversion.PyTorchParams do
         |> case do
           [prefix] -> prefix
         end
+    end
+  end
+
+  defp prefixes_by_suffix(prefixed_names) do
+    for prefixed_name <- prefixed_names,
+        {position, 1} <- :binary.matches(prefixed_name, "."),
+        reduce: %{} do
+      index ->
+        prefix = binary_part(prefixed_name, 0, position)
+        suffix = binary_part(prefixed_name, position + 1, byte_size(prefixed_name) - position - 1)
+        Map.update(index, suffix, MapSet.new([prefix]), &MapSet.put(&1, prefix))
     end
   end
 

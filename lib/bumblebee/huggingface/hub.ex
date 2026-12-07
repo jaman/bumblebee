@@ -3,7 +3,19 @@ defmodule Bumblebee.HuggingFace.Hub do
 
   alias Bumblebee.Utils.HTTP
 
-  @huggingface_endpoint "https://huggingface.co"
+  @default_endpoint "https://huggingface.co"
+
+  @doc """
+  Returns the Hugging Face Hub endpoint: the `HF_ENDPOINT` environment
+  variable, such as a mirror's URL, or `https://huggingface.co`.
+  """
+  @spec endpoint() :: String.t()
+  def endpoint() do
+    case System.get_env("HF_ENDPOINT") do
+      endpoint when endpoint in [nil, ""] -> @default_endpoint
+      endpoint -> String.trim_trailing(endpoint, "/")
+    end
+  end
 
   @doc """
   Returns a URL pointing to the given file in a Hugging Face repository.
@@ -11,7 +23,7 @@ defmodule Bumblebee.HuggingFace.Hub do
   @spec file_url(String.t(), String.t(), String.t() | nil) :: String.t()
   def file_url(repository_id, filename, revision) do
     revision = revision || "main"
-    @huggingface_endpoint <> "/#{repository_id}/resolve/#{revision}/#{filename}"
+    endpoint() <> "/#{repository_id}/resolve/#{revision}/#{filename}"
   end
 
   @doc """
@@ -21,7 +33,59 @@ defmodule Bumblebee.HuggingFace.Hub do
   def file_listing_url(repository_id, subdir, revision) do
     revision = revision || "main"
     path = if(subdir, do: "/" <> subdir)
-    @huggingface_endpoint <> "/api/models/#{repository_id}/tree/#{revision}#{path}"
+    endpoint() <> "/api/models/#{repository_id}/tree/#{revision}#{path}"
+  end
+
+  @doc """
+  Returns the cached file for `url` at `etag`, or `nil` when it is not
+  cached.
+
+  ## Options
+
+    * `:cache_dir` - the cache directory, defaults to `Bumblebee.cache_dir/0`
+
+    * `:cache_scope` - the namespace of the cached file, as in
+      `cached_download/2`
+
+  """
+  @spec cached_path(String.t(), String.t(), keyword()) :: String.t() | nil
+  def cached_path(url, etag, opts \\ []) do
+    cached_path_for_etag(cache_scope_dir(opts), url, etag)
+  end
+
+  @doc """
+  Returns the path where the file for `url` at `etag` is cached, creating
+  its directory. Once the file is written there, `store_cache_metadata/3`
+  makes it available to `cached_download/2`. Takes the options of
+  `cached_path/3`.
+  """
+  @spec cache_entry_path(String.t(), String.t(), keyword()) :: String.t()
+  def cache_entry_path(url, etag, opts \\ []) do
+    dir = cache_scope_dir(opts)
+    File.mkdir_p!(dir)
+    Path.join(dir, entry_filename(url, etag))
+  end
+
+  @doc """
+  Records that the file at `cache_entry_path/3` is the content of `url` at
+  `etag`, so that `cached_download/2` returns it without downloading.
+  Takes the options of `cached_path/3`.
+  """
+  @spec store_cache_metadata(String.t(), String.t(), keyword()) :: :ok | {:error, term()}
+  def store_cache_metadata(url, etag, opts \\ []) do
+    dir = cache_scope_dir(opts)
+    File.mkdir_p!(dir)
+    store_json(Path.join(dir, metadata_filename(url)), %{"etag" => etag, "url" => url})
+  end
+
+  defp cache_scope_dir(opts) do
+    dir = Path.join(opts[:cache_dir] || Bumblebee.cache_dir(), "huggingface")
+
+    if cache_scope = opts[:cache_scope] do
+      Path.join(dir, cache_scope)
+    else
+      dir
+    end
   end
 
   @doc """

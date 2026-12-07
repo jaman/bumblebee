@@ -34,6 +34,13 @@ defmodule Bumblebee.Text.Mistral do
         default: 32,
         doc: "the number of attention heads for each attention layer in the model"
       ],
+      attention_head_size: [
+        default: nil,
+        doc: """
+        the size of the key, value, and query projection per attention head.
+        Defaults to `hidden_size / num_attention_heads`
+        """
+      ],
       num_key_value_heads: [
         default: 8,
         doc: """
@@ -69,6 +76,10 @@ defmodule Bumblebee.Text.Mistral do
 
   @moduledoc """
   Mistral model family.
+
+  The language model of Mistral 3 checkpoints (such as Mistral Small 3.1)
+  loads as this model: their configuration's `"text_config"` is read, and
+  vision weights are ignored.
 
   ## Architectures
 
@@ -164,6 +175,7 @@ defmodule Bumblebee.Text.Mistral do
   def init_cache(spec, batch_size, max_length, _inputs) do
     Layers.Decoder.init_cache(batch_size, max_length,
       hidden_size: spec.hidden_size,
+      attention_head_size: attention_head_size(spec),
       decoder_num_attention_heads: spec.num_attention_heads,
       decoder_num_blocks: spec.num_blocks
     )
@@ -323,6 +335,7 @@ defmodule Bumblebee.Text.Mistral do
       num_attention_heads: spec.num_attention_heads,
       num_key_value_heads: spec.num_key_value_heads,
       hidden_size: spec.hidden_size,
+      attention_head_size: attention_head_size(spec),
       kernel_initializer: kernel_initializer(spec),
       layer_norm: &Layers.rms_norm(&1, name: &2, epsilon: spec.layer_norm_epsilon),
       ffn:
@@ -378,9 +391,19 @@ defmodule Bumblebee.Text.Mistral do
     Axon.Initializers.normal(scale: spec.initializer_scale)
   end
 
+  defp attention_head_size(spec),
+    do: spec.attention_head_size || div(spec.hidden_size, spec.num_attention_heads)
+
   defimpl Bumblebee.HuggingFace.Transformers.Config do
     def load(spec, data) do
       import Shared.Converters
+
+      data =
+        data
+        |> Map.merge(data["text_config"] || %{}, fn _key, value, text_value ->
+          text_value || value
+        end)
+        |> Map.reject(fn {_key, value} -> is_nil(value) end)
 
       opts =
         convert!(data,
@@ -389,6 +412,7 @@ defmodule Bumblebee.Text.Mistral do
           hidden_size: {"hidden_size", number()},
           num_blocks: {"num_hidden_layers", number()},
           num_attention_heads: {"num_attention_heads", number()},
+          attention_head_size: {"head_dim", optional(number())},
           num_key_value_heads: {"num_key_value_heads", number()},
           attention_window_size: {"sliding_window", optional(number())},
           intermediate_size: {"intermediate_size", number()},

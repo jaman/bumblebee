@@ -198,6 +198,9 @@ defmodule Bumblebee do
     "Phi3ForCausalLM" => {Bumblebee.Text.Phi3, :for_causal_language_modeling},
     "Phi3ForSequenceClassification" => {Bumblebee.Text.Phi3, :for_sequence_classification},
     "Phi3ForTokenClassification" => {Bumblebee.Text.Phi3, :for_token_classification},
+    "Qwen2Model" => {Bumblebee.Text.Qwen2, :base},
+    "Qwen2ForCausalLM" => {Bumblebee.Text.Qwen2, :for_causal_language_modeling},
+    "Qwen2ForSequenceClassification" => {Bumblebee.Text.Qwen2, :for_sequence_classification},
     "Qwen3Model" => {Bumblebee.Text.Qwen3, :base},
     "Qwen3ForCausalLM" => {Bumblebee.Text.Qwen3, :for_causal_language_modeling},
     "Qwen3ForSequenceClassification" => {Bumblebee.Text.Qwen3, :for_sequence_classification},
@@ -221,6 +224,9 @@ defmodule Bumblebee do
     "T5Model" => {Bumblebee.Text.T5, :base},
     "T5ForConditionalGeneration" => {Bumblebee.Text.T5, :for_conditional_generation},
     "T5EncoderModel" => {Bumblebee.Text.T5, :encoder},
+    "UMT5Model" => {Bumblebee.Text.T5, :base},
+    "UMT5ForConditionalGeneration" => {Bumblebee.Text.T5, :for_conditional_generation},
+    "UMT5EncoderModel" => {Bumblebee.Text.T5, :encoder},
     "ViTForImageClassification" => {Bumblebee.Vision.Vit, :for_image_classification},
     "ViTForMaskedImageModeling" => {Bumblebee.Vision.Vit, :for_masked_image_modeling},
     "ViTModel" => {Bumblebee.Vision.Vit, :base},
@@ -286,10 +292,13 @@ defmodule Bumblebee do
     "nomic_bert" => :bert,
     "phi" => :code_gen,
     "phi3" => :llama,
+    "qwen2" => :qwen2,
+    "qwen2_5_vl" => :qwen2,
     "qwen3" => :qwen2,
     "roberta" => :roberta,
     "smollm3" => :smollm3,
     "t5" => :t5,
+    "umt5" => :t5,
     "whisper" => :whisper,
     "xlm-roberta" => :xlm_roberta,
     # Both M2M100 and NLLB model checkpoints use the M2M100 model,
@@ -496,12 +505,36 @@ defmodule Bumblebee do
     end
   end
 
+  defp flatten_rope_parameters(%{} = data) do
+    data = Map.new(data, fn {key, value} -> {key, flatten_rope_parameters(value)} end)
+
+    case data do
+      %{"rope_parameters" => %{} = rope_parameters} ->
+        {theta, scaling} = Map.pop(rope_parameters, "rope_theta")
+
+        data
+        |> Map.update("rope_theta", theta, &(&1 || theta))
+        |> put_rope_scaling(scaling)
+
+      data ->
+        data
+    end
+  end
+
+  defp flatten_rope_parameters(data), do: data
+
+  defp put_rope_scaling(data, %{"rope_type" => rope_type} = scaling)
+       when rope_type not in [nil, "default"],
+       do: Map.update(data, "rope_scaling", scaling, &(&1 || scaling))
+
+  defp put_rope_scaling(data, _scaling), do: data
+
   defp decode_config(path) do
     path
     |> File.read!()
     |> Jason.decode()
     |> case do
-      {:ok, data} -> {:ok, data}
+      {:ok, data} -> {:ok, flatten_rope_parameters(data)}
       _ -> {:error, "failed to parse the config file, it is not a valid JSON"}
     end
   end
@@ -579,6 +612,12 @@ defmodule Bumblebee do
       parameters. By default diff is logged only if some parameters
       cannot be loaded
 
+    * `:param_transform` - a 2-arity function called with each parameter
+      tensor right after it is loaded, and a map with the `:layer` name,
+      the layer `:op` name and the `:param` name. Its result is stored
+      in place of the tensor, so parameters can be converted, for
+      example quantized, one at a time while the model loads
+
     * `:backend` - the backend to allocate the tensors on. It is either
       an atom or a tuple in the shape `{backend, options}`
 
@@ -626,6 +665,7 @@ defmodule Bumblebee do
         :params_filename,
         :safetensors_reader,
         :log_params_diff,
+        :param_transform,
         :backend,
         :type
       ])
@@ -674,7 +714,7 @@ defmodule Bumblebee do
         [
           params_mapping: params_mapping,
           loader_fun: loader_fun
-        ] ++ Keyword.take(opts, [:backend, :log_params_diff])
+        ] ++ Keyword.take(opts, [:backend, :log_params_diff, :param_transform])
 
       params = Bumblebee.Conversion.PyTorchParams.load_params!(model, input_template, paths, opts)
       {:ok, params}

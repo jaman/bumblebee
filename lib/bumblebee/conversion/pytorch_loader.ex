@@ -37,30 +37,57 @@ defmodule Bumblebee.Conversion.PyTorchLoader do
         end)
 
       binary = read_zip_file(unzip, Map.fetch!(file_name_map, "data.pkl"))
+      file = path |> resolve_symlinks() |> File.open!([:read, :binary, :raw])
 
-      {term, ""} =
-        Unpickler.load!(binary,
-          object_resolver: &object_resolver/1,
-          persistent_id_resolver: fn
-            {"storage", storage_type, key, _location, _size} ->
-              file_name = Map.fetch!(file_name_map, "data/#{key}")
-              {:storage, storage_type, {:zip, path, file_name}}
-          end
-        )
+      try do
+        {term, ""} =
+          Unpickler.load!(binary,
+            object_resolver: &object_resolver/1,
+            persistent_id_resolver: fn
+              {"storage", storage_type, key, _location, _size} ->
+                file_name = Map.fetch!(file_name_map, "data/#{key}")
+                {:storage, storage_type, storage_location(unzip, file, path, file_name)}
+            end
+          )
 
-      term
+        term
+      after
+        File.close(file)
+      end
     end)
+  end
+
+  defp storage_location(unzip, file, path, file_name) do
+    entry = Map.fetch!(unzip.cd_list, file_name)
+
+    case entry do
+      %{compression_method: 0, local_header_offset: header_offset, uncompressed_size: size} ->
+        {:ok, <<0x04034B50::little-32, _::binary-size(22), name_length::little-16, extra_length::little-16>>} =
+          :file.pread(file, header_offset, 30)
+
+        {:file, path, header_offset + 30 + name_length + extra_length, size}
+
+      _compressed ->
+        {:zip, path, file_name}
+    end
   end
 
   @doc false
   def open_zip!(path, fun) do
-    zip_file = Unzip.LocalFile.open(path)
+    zip_file = path |> resolve_symlinks() |> Unzip.LocalFile.open()
 
     try do
       {:ok, unzip} = Unzip.new(zip_file)
       fun.(unzip)
     after
       Unzip.LocalFile.close(zip_file)
+    end
+  end
+
+  defp resolve_symlinks(path) do
+    case File.read_link(path) do
+      {:ok, target} -> target |> Path.expand(Path.dirname(path)) |> resolve_symlinks()
+      {:error, _reason} -> path
     end
   end
 

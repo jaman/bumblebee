@@ -153,7 +153,7 @@ defmodule Bumblebee.Vision.DinoV2 do
     outputs = core(inputs, spec)
 
     hidden_state =
-      Axon.layer_norm(outputs.hidden_state, epsilon: spec.layer_norm_epsilon, name: "norm")
+      wide_layer_norm(outputs.hidden_state, epsilon: spec.layer_norm_epsilon, name: "norm")
 
     pooled_state = Layers.take_token(hidden_state, index: 0, axis: 1)
 
@@ -170,7 +170,7 @@ defmodule Bumblebee.Vision.DinoV2 do
     outputs = core(inputs, spec)
 
     hidden_state =
-      Axon.layer_norm(outputs.hidden_state, epsilon: spec.layer_norm_epsilon, name: "norm")
+      wide_layer_norm(outputs.hidden_state, epsilon: spec.layer_norm_epsilon, name: "norm")
 
     class_token = Layers.take_token(hidden_state, index: 0, axis: 1)
 
@@ -242,7 +242,7 @@ defmodule Bumblebee.Vision.DinoV2 do
 
       hidden_state =
         if spec.backbone_use_norm do
-          Axon.layer_norm(hidden_state,
+          wide_layer_norm(hidden_state,
             epsilon: spec.layer_norm_epsilon,
             name: join(name, "norm")
           )
@@ -326,11 +326,11 @@ defmodule Bumblebee.Vision.DinoV2 do
             {position_embeddings_batch_size, original_positions, original_positions,
              spec.hidden_size}
           )
-          |> Axon.Layers.resize(
-            size: {resized_height, resized_width},
-            method: :bicubic,
-            antialias: false
-          )
+          |> Nx.as_type(:f32)
+          |> then(&Nx.dot(bicubic_weights(resized_height, original_positions), [1], &1, [1]))
+          |> then(&Nx.dot(bicubic_weights(resized_width, original_positions), [1], &1, [2]))
+          |> Nx.transpose(axes: [2, 1, 0, 3])
+          |> Nx.as_type(Nx.type(input_position_embeddings))
           |> Nx.reshape({position_embeddings_batch_size, :auto, spec.hidden_size})
 
         Nx.concatenate([class_position_embedding, interpolated_position_embeddings], axis: 1)
@@ -338,6 +338,51 @@ defmodule Bumblebee.Vision.DinoV2 do
       [position_embeddings, pixel_values],
       op_name: :interpolate_position_embeddings
     )
+  end
+
+  @cubic -0.75
+
+  defp bicubic_weights(output_size, input_size) do
+    source =
+      Nx.iota({output_size, 1}, type: :f32)
+      |> Nx.add(0.5)
+      |> Nx.multiply(Nx.tensor(input_size / output_size, type: :f32))
+      |> Nx.subtract(0.5)
+
+    first = Nx.floor(source)
+    fraction = Nx.subtract(source, first)
+    positions = Nx.iota({1, input_size}, type: :f32)
+
+    [
+      {-1, far_tap(Nx.add(fraction, 1))},
+      {0, near_tap(fraction)},
+      {1, near_tap(Nx.subtract(1, fraction))},
+      {2, far_tap(Nx.subtract(2, fraction))}
+    ]
+    |> Enum.map(fn {offset, weight} ->
+      tap = first |> Nx.add(offset) |> Nx.clip(0, input_size - 1)
+      Nx.multiply(Nx.equal(positions, tap), weight)
+    end)
+    |> Enum.reduce(&Nx.add/2)
+  end
+
+  defp near_tap(distance) do
+    distance
+    |> Nx.multiply(@cubic + 2)
+    |> Nx.subtract(@cubic + 3)
+    |> Nx.multiply(distance)
+    |> Nx.multiply(distance)
+    |> Nx.add(1)
+  end
+
+  defp far_tap(distance) do
+    distance
+    |> Nx.multiply(@cubic)
+    |> Nx.subtract(5 * @cubic)
+    |> Nx.multiply(distance)
+    |> Nx.add(8 * @cubic)
+    |> Nx.multiply(distance)
+    |> Nx.subtract(4 * @cubic)
   end
 
   defp encoder(hidden_state, spec, opts) do
@@ -368,13 +413,30 @@ defmodule Bumblebee.Vision.DinoV2 do
       query_use_bias: spec.use_attention_bias,
       key_use_bias: spec.use_attention_bias,
       value_use_bias: spec.use_attention_bias,
-      layer_norm: [
-        epsilon: spec.layer_norm_epsilon
-      ],
+      layer_norm: &wide_layer_norm(&1, name: &2, epsilon: spec.layer_norm_epsilon),
       ffn: ffn,
       block_type: &block_impl(&1, &2, &3, spec),
       name: join(name, "blocks")
     )
+  end
+
+  defp wide_layer_norm(input, opts) do
+    width = fn shape -> {elem(shape, tuple_size(shape) - 1)} end
+    gamma = Axon.param("gamma", width, initializer: :ones)
+    beta = Axon.param("beta", width, initializer: :zeros)
+
+    Axon.layer(&wide_layer_norm_impl/4, [input, gamma, beta],
+      name: opts[:name],
+      op_name: :layer_norm,
+      epsilon: opts[:epsilon]
+    )
+  end
+
+  defp wide_layer_norm_impl(input, gamma, beta, opts) do
+    input
+    |> Nx.as_type(:f32)
+    |> Axon.Layers.layer_norm(Nx.as_type(gamma, :f32), Nx.as_type(beta, :f32), epsilon: opts[:epsilon])
+    |> Nx.as_type(Nx.type(input))
   end
 
   # A feed-forward network with SwiGLU nonlinearity as in https://arxiv.org/abs/2002.05202
